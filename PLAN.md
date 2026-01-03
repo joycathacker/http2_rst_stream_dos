@@ -10,6 +10,16 @@
 
 ---
 
+## Target: Binary-Only (Safari, WebKit, etc.)
+
+This design assumes **no source code access**. We work with:
+- Stripped binaries
+- Disassembly (Ghidra, IDA)
+- Dynamic instrumentation (Frida, DynamoRIO)
+- Crash logs and symbolicated stack traces
+
+---
+
 ## Architecture Overview
 
 ```
@@ -18,14 +28,13 @@ atlantis/
 ├── config.py            # Simple dict-based configuration
 ├── core.py              # Core loop: schedule → run → collect → decide
 ├── tools/
-│   ├── fuzzer.py        # AFL/libFuzzer wrapper tool
-│   ├── concolic.py      # Symbolic execution + Z3 constraint solving
-│   ├── grammar.py       # Grammar inference and generation
-│   ├── static.py        # CodeQL/Joern/SVF integration
+│   ├── fuzzer.py        # Frida-based coverage fuzzer, crash collection
+│   ├── concolic.py      # angr-based symbolic execution on binary
+│   ├── grammar.py       # Grammar inference from samples + LLM
+│   ├── binary.py        # Ghidra/IDA integration, disassembly, sinkpoints
 │   └── common.py        # Shared utilities (file ops, process mgmt)
 ├── agents/
-│   ├── analyzer.md      # LLM agent: taint analysis, vuln detection
-│   ├── patcher.md       # LLM agent: generate patches
+│   ├── analyzer.md      # LLM agent: crash triage, root cause from disasm
 │   └── coordinator.md   # LLM agent: resource allocation decisions
 └── state.py             # Simple state: dict + JSON persistence
 ```
@@ -49,13 +58,15 @@ from config import load_config
 
 def main():
     parser = argparse.ArgumentParser(description="ATLANTIS Bug Hunter")
-    parser.add_argument("target", help="Path to target binary/source")
+    parser.add_argument("target", help="Path to target binary or app bundle")
     parser.add_argument("--config", default="config.json", help="Config file")
     parser.add_argument("--timeout", type=int, default=3600, help="Hunt timeout in seconds")
+    parser.add_argument("--corpus", help="Initial input corpus directory")
+    parser.add_argument("--resume", help="Resume from saved state file")
     args = parser.parse_args()
 
     config = load_config(args.config)
-    anyio.run(run_hunt, args.target, config, args.timeout)
+    anyio.run(run_hunt, args.target, config, args.timeout, args.corpus, args.resume)
 
 if __name__ == "__main__":
     main()
@@ -73,20 +84,24 @@ DEFAULT_CONFIG = {
     "fuzzer": {
         "timeout_per_run": 60,
         "max_corpus_size": 10000,
+        "use_frida": True,           # Frida for coverage on closed binaries
+        "use_qemu": False,           # QEMU mode for AFL (Linux only)
     },
     "concolic": {
         "solver_timeout": 30,
         "max_path_depth": 50,
+        "engine": "angr",            # angr works on binaries
     },
-    "static": {
-        "tools": ["codeql", "joern"],  # which static analyzers to use
+    "binary": {
+        "disassembler": "ghidra",    # ghidra or ida
+        "auto_analyze": True,
     },
     "resource_weights": {
-        "fuzzer": 0.4,
+        "fuzzer": 0.5,
         "concolic": 0.2,
         "grammar": 0.15,
-        "static": 0.15,
-        "llm": 0.1,
+        "binary": 0.1,
+        "llm": 0.05,
     },
 }
 
@@ -104,39 +119,32 @@ def load_config(path: str) -> dict:
 
 import json
 from pathlib import Path
-from dataclasses import dataclass, asdict
 from typing import Optional
 
-# State is just a dict with known keys
 def new_state(target: str) -> dict:
     return {
         "target": target,
-        "crashes": [],           # List of {input, crash_loc, stack_trace}
-        "coverage": set(),       # Set of (file, line) tuples
-        "constraints": [],       # Collected path constraints
-        "grammar": None,         # Inferred input grammar
-        "vulns": [],             # Confirmed vulnerabilities
-        "patches": [],           # Generated patches
+        "crashes": [],              # {input_hash, crash_addr, stack, signal, timestamp}
+        "coverage": {},             # {block_addr: hit_count}
+        "corpus": [],               # List of input hashes in corpus
+        "sinkpoints": [],           # Dangerous functions/gadgets found in binary
+        "vulns": [],                # Confirmed vulnerabilities
         "stats": {
             "fuzzer_execs": 0,
             "paths_explored": 0,
+            "unique_crashes": 0,
             "time_elapsed": 0,
         }
     }
 
 def save_state(state: dict, path: str = "state.json"):
-    # Convert sets to lists for JSON
-    s = state.copy()
-    s["coverage"] = list(s["coverage"])
     with open(path, "w") as f:
-        json.dump(s, f, indent=2)
+        json.dump(state, f, indent=2)
 
-def load_state(path: str = "state.json") -> Optional[dict]:
+def load_state(path: str) -> Optional[dict]:
     if Path(path).exists():
         with open(path) as f:
-            s = json.load(f)
-        s["coverage"] = set(tuple(x) for x in s["coverage"])
-        return s
+            return json.load(f)
     return None
 ```
 
@@ -146,81 +154,94 @@ def load_state(path: str = "state.json") -> Optional[dict]:
 
 import asyncio
 from claude_agent_sdk import ClaudeSDKClient
-from state import new_state, save_state
+from state import new_state, save_state, load_state
 from tools.fuzzer import run_fuzzer
 from tools.concolic import run_concolic
 from tools.grammar import infer_grammar, generate_inputs
-from tools.static import run_static_analysis
+from tools.binary import analyze_binary, find_sinkpoints
 
-async def run_hunt(target: str, config: dict, timeout: int):
-    state = new_state(target)
+async def run_hunt(target: str, config: dict, timeout: int, corpus_path: str = None, resume_path: str = None):
+    # Resume or start fresh
+    if resume_path:
+        state = load_state(resume_path) or new_state(target)
+    else:
+        state = new_state(target)
+
     client = ClaudeSDKClient(
         model=config["model"],
-        tools=[run_fuzzer, run_concolic, run_static_analysis,
-               infer_grammar, generate_inputs, analyze_crash, generate_patch],
+        tools=[run_fuzzer, run_concolic, analyze_binary,
+               infer_grammar, generate_inputs, analyze_crash],
     )
 
     start_time = asyncio.get_event_loop().time()
 
-    # Initial static analysis to find sinkpoints
-    print("[*] Running initial static analysis...")
-    sinkpoints = await run_static_pass(target, config, state)
-    state["sinkpoints"] = sinkpoints
+    # Initial binary analysis to find sinkpoints
+    print("[*] Analyzing binary for sinkpoints...")
+    state["sinkpoints"] = await find_sinkpoints(target, config["binary"])
+    print(f"[*] Found {len(state['sinkpoints'])} potential sinkpoints")
+
+    # Load initial corpus if provided
+    if corpus_path:
+        load_corpus(corpus_path, state)
 
     # Main hunt loop
     while (asyncio.get_event_loop().time() - start_time) < timeout:
-        # Pick strategy based on weights (adjusted by progress)
         strategy = pick_strategy(state, config)
         print(f"[*] Running strategy: {strategy}")
 
         if strategy == "fuzzer":
             new_crashes = await run_fuzzer(target, state, config["fuzzer"])
-            state["crashes"].extend(new_crashes)
+            for crash in new_crashes:
+                if not is_dupe_crash(crash, state["crashes"]):
+                    state["crashes"].append(crash)
+                    state["stats"]["unique_crashes"] += 1
 
         elif strategy == "concolic":
-            new_paths = await run_concolic(target, state, config["concolic"])
-            state["constraints"].extend(new_paths)
+            new_inputs = await run_concolic(target, state, config["concolic"])
+            state["corpus"].extend(new_inputs)
 
         elif strategy == "grammar":
-            if state["grammar"] is None:
-                state["grammar"] = await infer_grammar(target, client)
-            inputs = generate_inputs(state["grammar"])
-            # Feed to fuzzer corpus
+            if not state.get("grammar"):
+                # Infer grammar from corpus samples + binary strings
+                state["grammar"] = await infer_grammar(target, state, client)
+            new_inputs = generate_inputs(state["grammar"], 50)
+            add_to_corpus(new_inputs, state)
 
         elif strategy == "llm":
-            # Use Claude to analyze crashes and generate PoCs
+            # Analyze unprocessed crashes
             for crash in state["crashes"]:
                 if not crash.get("analyzed"):
-                    result = await analyze_with_llm(crash, client)
+                    result = await analyze_crash_with_llm(crash, target, client, config)
                     crash["analyzed"] = True
-                    if result.get("confirmed"):
-                        state["vulns"].append(result)
+                    crash["analysis"] = result
+                    if result.get("exploitable"):
+                        state["vulns"].append({**crash, **result})
 
-        # Periodic save
         save_state(state)
         state["stats"]["time_elapsed"] = asyncio.get_event_loop().time() - start_time
 
-    # Final report
-    print(f"\n[+] Hunt complete. Found {len(state['vulns'])} vulnerabilities.")
+    print(f"\n[+] Hunt complete.")
+    print(f"    Unique crashes: {state['stats']['unique_crashes']}")
+    print(f"    Confirmed vulns: {len(state['vulns'])}")
     return state
 
 def pick_strategy(state: dict, config: dict) -> str:
-    """Simple weighted random selection, adjusted by progress."""
+    """Weighted random, adjusted by progress."""
     import random
-
     weights = config["resource_weights"].copy()
 
-    # Boost fuzzer if finding crashes
-    if len(state["crashes"]) > 0 and state["stats"]["fuzzer_execs"] < 10000:
-        weights["fuzzer"] *= 1.5
+    # Boost fuzzer if finding new coverage
+    if len(state["coverage"]) > 0 and state["stats"]["fuzzer_execs"] < 50000:
+        weights["fuzzer"] *= 1.3
 
-    # Boost concolic if fuzzer stalled
-    if state["stats"]["fuzzer_execs"] > 5000 and len(state["crashes"]) == 0:
+    # Boost concolic if fuzzer coverage stalled
+    recent_coverage_growth = estimate_coverage_growth(state)
+    if recent_coverage_growth < 0.01:
         weights["concolic"] *= 2.0
 
-    # Boost LLM if we have unanalyzed crashes
+    # Boost LLM if unanalyzed crashes piling up
     unanalyzed = sum(1 for c in state["crashes"] if not c.get("analyzed"))
-    if unanalyzed > 5:
+    if unanalyzed > 3:
         weights["llm"] *= 2.0
 
     total = sum(weights.values())
@@ -230,91 +251,439 @@ def pick_strategy(state: dict, config: dict) -> str:
         cumulative += weight
         if r <= cumulative:
             return strategy
-    return "fuzzer"  # default
+    return "fuzzer"
+
+def is_dupe_crash(new_crash: dict, existing: list) -> bool:
+    """Dedupe by crash address + top 3 stack frames."""
+    key = (new_crash["crash_addr"], tuple(new_crash.get("stack", [])[:3]))
+    for c in existing:
+        existing_key = (c["crash_addr"], tuple(c.get("stack", [])[:3]))
+        if key == existing_key:
+            return True
+    return False
+
+def estimate_coverage_growth(state: dict) -> float:
+    """Rough heuristic for coverage growth rate."""
+    # Would track coverage over time windows in real impl
+    return 0.05  # placeholder
+
+def load_corpus(path: str, state: dict):
+    """Load initial corpus from directory."""
+    from pathlib import Path
+    for f in Path(path).glob("*"):
+        if f.is_file():
+            state["corpus"].append(f.read_bytes().hex())
+
+def add_to_corpus(inputs: list, state: dict):
+    for inp in inputs:
+        h = hash_input(inp)
+        if h not in state["corpus"]:
+            state["corpus"].append(h)
+
+def hash_input(data: bytes) -> str:
+    import hashlib
+    return hashlib.sha256(data).hexdigest()[:16]
 ```
 
 ---
 
-### Phase 2: Tool Implementations
+### Phase 2: Binary-Only Tool Implementations
+
+**File: `tools/binary.py`**
+```python
+"""Binary analysis. Ghidra/IDA for disassembly, find dangerous sinks."""
+
+import subprocess
+import json
+from pathlib import Path
+
+# Dangerous functions to look for in imports/calls
+DANGEROUS_SINKS = [
+    "memcpy", "memmove", "strcpy", "strncpy", "strcat", "sprintf", "vsprintf",
+    "gets", "scanf", "fscanf", "sscanf",
+    "malloc", "realloc", "free",  # heap operations
+    "system", "popen", "execve", "execl",
+    "objc_msgSend",  # ObjC dispatch - many vulns here
+]
+
+async def find_sinkpoints(target: str, config: dict) -> list:
+    """Find dangerous function calls in binary."""
+    sinkpoints = []
+
+    if config.get("disassembler") == "ghidra":
+        sinkpoints = await analyze_with_ghidra(target)
+    elif config.get("disassembler") == "ida":
+        sinkpoints = await analyze_with_ida(target)
+    else:
+        # Fallback: just parse imports with objdump/nm
+        sinkpoints = parse_imports(target)
+
+    return sinkpoints
+
+async def analyze_with_ghidra(target: str) -> list:
+    """Run Ghidra headless analysis."""
+    sinkpoints = []
+
+    # Ghidra headless script to find xrefs to dangerous functions
+    script = """
+# Ghidra script: find_sinks.py
+from ghidra.program.model.symbol import SymbolType
+from ghidra.program.model.listing import Function
+
+dangerous = ["memcpy", "strcpy", "sprintf", "malloc", "free", "objc_msgSend"]
+results = []
+
+fm = currentProgram.getFunctionManager()
+for func_name in dangerous:
+    syms = getSymbols(func_name, None)
+    for sym in syms:
+        refs = getReferencesTo(sym.getAddress())
+        for ref in refs:
+            caller = fm.getFunctionContaining(ref.getFromAddress())
+            if caller:
+                results.append({
+                    "sink": func_name,
+                    "caller": caller.getName(),
+                    "addr": str(ref.getFromAddress()),
+                })
+
+import json
+print("SINKPOINTS:" + json.dumps(results))
+"""
+
+    script_path = Path("/tmp/find_sinks.py")
+    script_path.write_text(script)
+
+    result = subprocess.run([
+        "analyzeHeadless", "/tmp/ghidra_project", "analysis",
+        "-import", target,
+        "-postScript", str(script_path),
+        "-scriptlog", "/tmp/ghidra_log.txt"
+    ], capture_output=True, timeout=300)
+
+    # Parse output
+    for line in result.stdout.decode().splitlines():
+        if line.startswith("SINKPOINTS:"):
+            data = json.loads(line.split(":", 1)[1])
+            for sp in data:
+                sinkpoints.append({
+                    "type": sp["sink"],
+                    "caller": sp["caller"],
+                    "address": sp["addr"],
+                })
+
+    return sinkpoints
+
+async def analyze_with_ida(target: str) -> list:
+    """Run IDA in batch mode."""
+    # Similar approach with IDA Python script
+    return []
+
+def parse_imports(target: str) -> list:
+    """Fallback: parse imports with nm/objdump."""
+    sinkpoints = []
+
+    result = subprocess.run(["nm", "-u", target], capture_output=True)
+    imports = result.stdout.decode().splitlines()
+
+    for line in imports:
+        for sink in DANGEROUS_SINKS:
+            if sink in line:
+                sinkpoints.append({
+                    "type": sink,
+                    "address": "unknown",
+                    "source": "import",
+                })
+
+    return sinkpoints
+
+def get_disassembly_context(target: str, address: int, lines: int = 20) -> str:
+    """Get disassembly around an address for LLM analysis."""
+
+    # Use objdump or r2 for quick disassembly
+    result = subprocess.run([
+        "objdump", "-d",
+        f"--start-address={address - 0x40}",
+        f"--stop-address={address + 0x40}",
+        target
+    ], capture_output=True)
+
+    return result.stdout.decode()
+```
 
 **File: `tools/fuzzer.py`**
 ```python
-"""Fuzzer integration. Wraps AFL/libFuzzer, collects crashes."""
+"""Binary fuzzing with coverage. Frida-based for closed-source targets."""
 
 import subprocess
 import tempfile
+import json
 from pathlib import Path
 
 async def run_fuzzer(target: str, state: dict, config: dict) -> list:
-    """Run one fuzzing iteration. Returns list of new crashes."""
+    """Run one fuzzing iteration. Returns new crashes."""
+    crashes = []
+
+    if config.get("use_frida"):
+        crashes = await fuzz_with_frida(target, state, config)
+    elif config.get("use_qemu"):
+        crashes = await fuzz_with_afl_qemu(target, state, config)
+    else:
+        crashes = await fuzz_basic(target, state, config)
+
+    return crashes
+
+async def fuzz_with_frida(target: str, state: dict, config: dict) -> list:
+    """Use Frida for coverage-guided fuzzing on binary."""
+    crashes = []
+
+    # Frida script for basic block coverage
+    frida_script = """
+'use strict';
+
+const coverage = new Set();
+const moduleName = Process.enumerateModules()[0].name;
+
+Stalker.follow(Process.getCurrentThreadId(), {
+    events: { compile: true },
+    onReceive: function(events) {
+        const dominated = Stalker.parse(events, { stringify: false, annotate: false });
+        for (const [type, from, to] of dominated) {
+            if (type === 'block') {
+                coverage.add(from.toString(16));
+            }
+        }
+    }
+});
+
+rpc.exports = {
+    getCoverage: function() {
+        return Array.from(coverage);
+    }
+};
+"""
+
+    with tempfile.TemporaryDirectory() as workdir:
+        workdir = Path(workdir)
+        script_path = workdir / "coverage.js"
+        script_path.write_text(frida_script)
+
+        # Get corpus inputs
+        corpus = get_corpus_inputs(state)
+
+        for inp in corpus[:100]:  # Limit per iteration
+            # Mutate input
+            mutated = mutate_input(inp)
+            input_path = workdir / "input"
+            input_path.write_bytes(mutated)
+
+            # Run target with Frida
+            try:
+                result = subprocess.run([
+                    "frida", "-l", str(script_path),
+                    "-f", target, "--",
+                    str(input_path)
+                ], capture_output=True, timeout=config["timeout_per_run"])
+
+                # Check for crash
+                if result.returncode < 0:  # Negative = signal
+                    crash = parse_crash(result, mutated, target)
+                    crashes.append(crash)
+
+                # Update coverage
+                # (Would parse Frida output for coverage data)
+
+            except subprocess.TimeoutExpired:
+                pass  # Input caused hang, might be interesting
+
+            state["stats"]["fuzzer_execs"] += 1
+
+    return crashes
+
+async def fuzz_with_afl_qemu(target: str, state: dict, config: dict) -> list:
+    """AFL++ in QEMU mode for binary-only fuzzing."""
     crashes = []
 
     with tempfile.TemporaryDirectory() as workdir:
-        corpus_dir = Path(workdir) / "corpus"
-        crash_dir = Path(workdir) / "crashes"
+        workdir = Path(workdir)
+        corpus_dir = workdir / "corpus"
+        output_dir = workdir / "output"
         corpus_dir.mkdir()
-        crash_dir.mkdir()
+        output_dir.mkdir()
 
-        # Seed corpus from previous inputs + grammar-generated
+        # Seed corpus
         seed_corpus(corpus_dir, state)
 
-        # Run AFL (or libFuzzer based on target type)
+        # Run AFL++ with QEMU
         cmd = [
             "afl-fuzz",
+            "-Q",  # QEMU mode
             "-i", str(corpus_dir),
-            "-o", str(workdir),
+            "-o", str(output_dir),
             "-t", str(config["timeout_per_run"] * 1000),
             "--", target, "@@"
         ]
 
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         try:
-            proc.wait(timeout=config["timeout_per_run"])
+            proc.wait(timeout=config["timeout_per_run"] * 2)
         except subprocess.TimeoutExpired:
             proc.kill()
 
         # Collect crashes
-        for crash_file in crash_dir.glob("*"):
-            crash_input = crash_file.read_bytes()
-            stack = get_crash_stack(target, crash_input)
-            crashes.append({
-                "input": crash_input.hex(),
-                "crash_loc": extract_crash_location(stack),
-                "stack_trace": stack,
-            })
+        crash_dir = output_dir / "default" / "crashes"
+        if crash_dir.exists():
+            for crash_file in crash_dir.glob("id*"):
+                crash_input = crash_file.read_bytes()
+                crash_info = get_crash_info(target, crash_input)
+                crashes.append(crash_info)
 
-        state["stats"]["fuzzer_execs"] += get_exec_count(workdir)
+        state["stats"]["fuzzer_execs"] += get_afl_execs(output_dir)
 
     return crashes
 
+async def fuzz_basic(target: str, state: dict, config: dict) -> list:
+    """Basic mutation fuzzing without coverage (fallback)."""
+    crashes = []
+    corpus = get_corpus_inputs(state)
+
+    for inp in corpus[:50]:
+        for _ in range(20):  # Mutations per input
+            mutated = mutate_input(inp)
+            crash = try_input(target, mutated, config["timeout_per_run"])
+            if crash:
+                crashes.append(crash)
+            state["stats"]["fuzzer_execs"] += 1
+
+    return crashes
+
+def mutate_input(data: bytes) -> bytes:
+    """Simple mutation strategies."""
+    import random
+
+    if len(data) == 0:
+        return bytes([random.randint(0, 255) for _ in range(random.randint(1, 100))])
+
+    data = bytearray(data)
+    strategy = random.choice(["flip", "insert", "delete", "havoc"])
+
+    if strategy == "flip":
+        # Flip random bits
+        for _ in range(random.randint(1, 5)):
+            pos = random.randint(0, len(data) - 1)
+            data[pos] ^= (1 << random.randint(0, 7))
+
+    elif strategy == "insert":
+        pos = random.randint(0, len(data))
+        data.insert(pos, random.randint(0, 255))
+
+    elif strategy == "delete" and len(data) > 1:
+        pos = random.randint(0, len(data) - 1)
+        del data[pos]
+
+    elif strategy == "havoc":
+        # Multiple random operations
+        for _ in range(random.randint(1, 10)):
+            op = random.choice(["flip", "insert", "delete", "overwrite"])
+            if op == "overwrite" and len(data) > 0:
+                pos = random.randint(0, len(data) - 1)
+                data[pos] = random.randint(0, 255)
+
+    return bytes(data)
+
+def get_corpus_inputs(state: dict) -> list:
+    """Get input bytes from corpus."""
+    inputs = []
+    for h in state.get("corpus", [])[:200]:
+        try:
+            inputs.append(bytes.fromhex(h))
+        except:
+            pass
+    if not inputs:
+        # Default seed
+        inputs = [b"", b"\x00", b"A" * 100, b"\xff" * 50]
+    return inputs
+
 def seed_corpus(corpus_dir: Path, state: dict):
-    """Put interesting inputs in corpus."""
-    # From grammar-generated inputs
-    if state.get("grammar_inputs"):
-        for i, inp in enumerate(state["grammar_inputs"][:100]):
-            (corpus_dir / f"grammar_{i}").write_bytes(inp)
+    for i, h in enumerate(state.get("corpus", [])[:100]):
+        try:
+            (corpus_dir / f"seed_{i}").write_bytes(bytes.fromhex(h))
+        except:
+            pass
+    if not any(corpus_dir.iterdir()):
+        (corpus_dir / "default").write_bytes(b"seed")
 
-def get_crash_stack(target: str, input_bytes: bytes) -> str:
-    """Run target with input, capture stack trace."""
-    proc = subprocess.run(
-        [target], input=input_bytes, capture_output=True, timeout=5
-    )
-    return proc.stderr.decode(errors="replace")
+def try_input(target: str, data: bytes, timeout: int) -> dict | None:
+    """Run target with input, return crash info if crashed."""
+    try:
+        result = subprocess.run(
+            [target], input=data, capture_output=True, timeout=timeout
+        )
+        if result.returncode < 0:  # Killed by signal
+            return parse_crash(result, data, target)
+    except subprocess.TimeoutExpired:
+        pass
+    except Exception:
+        pass
+    return None
 
-def extract_crash_location(stack: str) -> str:
-    """Parse stack trace to get crash location."""
-    # Simple heuristic: first line with file:line
+def parse_crash(result, input_bytes: bytes, target: str) -> dict:
+    """Parse crash information from a run."""
+    import signal
+    import hashlib
+
+    sig = -result.returncode
+    sig_name = signal.Signals(sig).name if sig in signal._value2member_map_ else f"SIG{sig}"
+
+    # Try to get crash address from stderr (ASAN, crash reporter, etc)
+    stderr = result.stderr.decode(errors="replace")
+    crash_addr = extract_crash_addr(stderr)
+    stack = extract_stack(stderr)
+
+    return {
+        "input_hash": hashlib.sha256(input_bytes).hexdigest()[:16],
+        "input": input_bytes.hex(),
+        "signal": sig_name,
+        "crash_addr": crash_addr,
+        "stack": stack,
+        "stderr": stderr[:2000],  # Truncate
+    }
+
+def extract_crash_addr(stderr: str) -> str:
+    """Extract crash address from stderr."""
     import re
-    match = re.search(r'(\S+\.(c|cpp|cc|h)):(\d+)', stack)
-    if match:
-        return f"{match.group(1)}:{match.group(3)}"
+    # ASAN format
+    m = re.search(r'pc\s+0x([0-9a-fA-F]+)', stderr)
+    if m:
+        return m.group(1)
+    # macOS crash format
+    m = re.search(r'Thread \d+ Crashed:.*?0x([0-9a-fA-F]+)', stderr, re.DOTALL)
+    if m:
+        return m.group(1)
     return "unknown"
 
-def get_exec_count(workdir: Path) -> int:
-    """Read AFL stats for exec count."""
-    stats_file = Path(workdir) / "fuzzer_stats"
-    if stats_file.exists():
-        for line in stats_file.read_text().splitlines():
+def extract_stack(stderr: str) -> list:
+    """Extract stack frames from stderr."""
+    import re
+    frames = []
+    # Generic frame pattern
+    for m in re.finditer(r'#\d+\s+0x([0-9a-fA-F]+)', stderr):
+        frames.append(m.group(1))
+    # macOS crash format
+    if not frames:
+        for m in re.finditer(r'\d+\s+\S+\s+0x([0-9a-fA-F]+)', stderr):
+            frames.append(m.group(1))
+    return frames[:20]
+
+def get_crash_info(target: str, input_bytes: bytes) -> dict:
+    """Re-run to get crash details."""
+    result = subprocess.run([target], input=input_bytes, capture_output=True, timeout=10)
+    return parse_crash(result, input_bytes, target)
+
+def get_afl_execs(output_dir: Path) -> int:
+    stats = output_dir / "default" / "fuzzer_stats"
+    if stats.exists():
+        for line in stats.read_text().splitlines():
             if line.startswith("execs_done"):
                 return int(line.split(":")[1].strip())
     return 0
@@ -322,348 +691,299 @@ def get_exec_count(workdir: Path) -> int:
 
 **File: `tools/concolic.py`**
 ```python
-"""Concolic execution. Concrete + symbolic, solve with Z3."""
+"""Concolic execution on binaries using angr."""
 
 import subprocess
-from z3 import Solver, sat, BitVec, BitVecVal
+from pathlib import Path
 
 async def run_concolic(target: str, state: dict, config: dict) -> list:
-    """Run concolic execution pass. Returns new path constraints."""
-    new_paths = []
+    """Run concolic/symbolic execution to find new paths."""
+    new_inputs = []
 
-    # Use existing inputs as starting points
-    seeds = get_seeds_for_concolic(state)
-
-    for seed in seeds[:10]:  # Limit per iteration
-        # Run with symbolic tracing (via KLEE, angr, or custom tracer)
-        constraints = trace_execution(target, seed, config)
-
-        # Negate each branch constraint to find new paths
-        for i, constraint in enumerate(constraints):
-            negated = negate_constraint(constraints[:i] + [("not", constraint)])
-            solution = solve_constraints(negated, config["solver_timeout"])
-
-            if solution:
-                new_paths.append({
-                    "input": solution,
-                    "path_id": hash(tuple(constraints[:i+1])),
-                })
-                state["stats"]["paths_explored"] += 1
-
-    return new_paths
-
-def trace_execution(target: str, input_bytes: bytes, config: dict) -> list:
-    """Trace execution and collect path constraints."""
-    # This would integrate with KLEE/angr/Triton
-    # Simplified: use PIN or DynamoRIO for tracing
-
-    # For now, return mock constraints (real impl uses symbolic executor)
-    return []
-
-def negate_constraint(constraints: list) -> list:
-    """Negate the last constraint in path."""
-    if not constraints:
+    try:
+        import angr
+        import claripy
+    except ImportError:
+        print("[!] angr not installed, skipping concolic")
         return []
-    *prefix, last = constraints
-    if isinstance(last, tuple) and last[0] == "not":
-        return prefix + [last[1]]
-    return prefix + [("not", last)]
 
-def solve_constraints(constraints: list, timeout: int) -> bytes | None:
-    """Use Z3 to solve constraints, return concrete input."""
-    solver = Solver()
-    solver.set("timeout", timeout * 1000)
+    # Get interesting seeds (crashes, high-coverage inputs)
+    seeds = get_seeds(state)
 
-    # Build Z3 expression from constraints
-    # (Real impl would translate IR constraints to Z3)
+    for seed in seeds[:5]:  # Limit per iteration
+        try:
+            inputs = explore_from_seed(target, seed, config)
+            new_inputs.extend(inputs)
+            state["stats"]["paths_explored"] += len(inputs)
+        except Exception as e:
+            print(f"[!] Concolic error: {e}")
 
-    if solver.check() == sat:
-        model = solver.model()
-        # Extract input bytes from model
-        return bytes()  # Placeholder
-    return None
+    return new_inputs
 
-def get_seeds_for_concolic(state: dict) -> list:
-    """Get interesting seeds: crashes, high-coverage inputs."""
+def explore_from_seed(target: str, seed: bytes, config: dict) -> list:
+    """Use angr to explore paths from a seed input."""
+    import angr
+    import claripy
+
+    new_inputs = []
+
+    # Create angr project
+    proj = angr.Project(target, auto_load_libs=False)
+
+    # Create symbolic input
+    input_len = max(len(seed), 100)
+    sym_input = claripy.BVS("input", input_len * 8)
+
+    # Initial state with symbolic stdin
+    state = proj.factory.entry_state(
+        stdin=angr.SimFileStream(name='stdin', content=sym_input)
+    )
+
+    # Exploration with timeout
+    simgr = proj.factory.simulation_manager(state)
+
+    try:
+        # Explore for limited steps
+        simgr.run(n=config.get("max_path_depth", 50))
+
+        # Extract concrete inputs from found states
+        for found_state in simgr.deadended[:10]:
+            try:
+                concrete = found_state.solver.eval(sym_input, cast_to=bytes)
+                new_inputs.append(concrete.hex())
+            except:
+                pass
+
+    except Exception as e:
+        print(f"[!] angr exploration failed: {e}")
+
+    return new_inputs
+
+def get_seeds(state: dict) -> list:
+    """Get good starting points for symbolic execution."""
     seeds = []
-    for crash in state["crashes"]:
-        seeds.append(bytes.fromhex(crash["input"]))
+
+    # Crashes are interesting starting points
+    for crash in state.get("crashes", [])[:3]:
+        try:
+            seeds.append(bytes.fromhex(crash["input"]))
+        except:
+            pass
+
+    # Also use corpus inputs
+    for h in state.get("corpus", [])[:5]:
+        try:
+            seeds.append(bytes.fromhex(h))
+        except:
+            pass
+
+    if not seeds:
+        seeds = [b"seed"]
+
     return seeds
 ```
 
 **File: `tools/grammar.py`**
 ```python
-"""Grammar inference and structured input generation."""
+"""Grammar inference for structured inputs (no source code)."""
 
 from claude_agent_sdk import ClaudeSDKClient
 import random
 
-async def infer_grammar(target: str, client: ClaudeSDKClient) -> dict:
-    """Use LLM to infer input grammar from harness/source."""
+async def infer_grammar(target: str, state: dict, client: ClaudeSDKClient) -> dict:
+    """Infer input grammar from samples and binary strings."""
 
-    # Read harness code if available
-    harness_code = read_harness(target)
+    # Collect evidence: sample inputs, strings from binary
+    samples = get_sample_inputs(state)
+    strings = extract_binary_strings(target)
 
-    # Ask Claude to infer grammar
-    prompt = f"""Analyze this test harness and infer the input format grammar.
-Return a JSON grammar specification with:
-- tokens: list of terminal symbols
-- rules: production rules
-- constraints: semantic constraints
+    prompt = f"""Analyze these inputs and binary strings to infer the input format.
 
-Harness code:
-```
-{harness_code}
-```
+Sample inputs (hex):
+{format_samples(samples)}
 
-Return ONLY valid JSON, no explanation."""
+Interesting strings from binary:
+{strings[:2000]}
+
+Based on this evidence, what is the likely input format?
+Return a JSON grammar with:
+- "type": "binary" | "text" | "structured"
+- "format": description of format (e.g., "length-prefixed records", "JSON", "PNG")
+- "tokens": list of important byte sequences or strings
+- "rules": grammar production rules if structured
+- "constraints": size limits, magic bytes, etc.
+
+Return ONLY valid JSON."""
 
     response = await client.send_message(prompt)
 
-    # Parse grammar from response
     import json
     try:
-        grammar = json.loads(extract_json(response))
-        return grammar
+        return json.loads(extract_json(response))
     except:
         return default_grammar()
 
-def generate_inputs(grammar: dict, count: int = 100) -> list:
-    """Generate inputs from grammar. Simple recursive descent."""
+def generate_inputs(grammar: dict, count: int = 50) -> list:
+    """Generate inputs based on inferred grammar."""
     inputs = []
+
+    fmt_type = grammar.get("type", "binary")
+
+    if fmt_type == "binary":
+        inputs = generate_binary_inputs(grammar, count)
+    elif fmt_type == "text":
+        inputs = generate_text_inputs(grammar, count)
+    elif fmt_type == "structured":
+        inputs = generate_structured_inputs(grammar, count)
+
+    return [inp.hex() if isinstance(inp, bytes) else inp.encode().hex() for inp in inputs]
+
+def generate_binary_inputs(grammar: dict, count: int) -> list:
+    """Generate binary format inputs."""
+    inputs = []
+
+    constraints = grammar.get("constraints", {})
+    min_size = constraints.get("min_size", 1)
+    max_size = constraints.get("max_size", 1000)
+    magic = bytes.fromhex(constraints.get("magic", "")) if constraints.get("magic") else b""
+
     for _ in range(count):
-        inp = generate_from_rule(grammar, grammar.get("start", "S"))
-        inputs.append(inp.encode() if isinstance(inp, str) else inp)
+        size = random.randint(min_size, max_size)
+        data = magic + bytes(random.randint(0, 255) for _ in range(size - len(magic)))
+        inputs.append(data)
+
     return inputs
 
-def generate_from_rule(grammar: dict, symbol: str) -> str:
-    """Recursively generate from grammar rule."""
-    if symbol in grammar.get("tokens", []):
+def generate_text_inputs(grammar: dict, count: int) -> list:
+    """Generate text format inputs."""
+    inputs = []
+    tokens = grammar.get("tokens", ["test", "foo", "bar", "123"])
+
+    for _ in range(count):
+        parts = [random.choice(tokens) for _ in range(random.randint(1, 10))]
+        sep = random.choice([" ", "\n", ",", ";", ""])
+        inputs.append(sep.join(parts))
+
+    return inputs
+
+def generate_structured_inputs(grammar: dict, count: int) -> list:
+    """Generate from grammar rules."""
+    inputs = []
+    rules = grammar.get("rules", {})
+    start = grammar.get("start", "S")
+
+    for _ in range(count):
+        try:
+            inp = expand_rule(rules, start, depth=0)
+            inputs.append(inp)
+        except:
+            inputs.append("fallback")
+
+    return inputs
+
+def expand_rule(rules: dict, symbol: str, depth: int) -> str:
+    if depth > 20:
+        return ""
+    if symbol not in rules:
         return symbol
 
-    rules = grammar.get("rules", {}).get(symbol, [])
-    if not rules:
-        return ""
-
-    rule = random.choice(rules)
+    production = random.choice(rules[symbol])
     result = ""
-    for item in rule:
+    for item in production:
         if item.startswith("<") and item.endswith(">"):
-            result += generate_from_rule(grammar, item[1:-1])
+            result += expand_rule(rules, item[1:-1], depth + 1)
         else:
             result += item
     return result
 
-def read_harness(target: str) -> str:
-    """Read harness source code."""
-    from pathlib import Path
-    harness_path = Path(target).with_suffix(".harness.c")
-    if harness_path.exists():
-        return harness_path.read_text()
-    # Try to find LLVMFuzzerTestOneInput
-    # ...
-    return ""
+def get_sample_inputs(state: dict) -> list:
+    """Get sample inputs from corpus."""
+    samples = []
+    for h in state.get("corpus", [])[:10]:
+        try:
+            samples.append(bytes.fromhex(h))
+        except:
+            pass
+    return samples
 
-def default_grammar() -> dict:
-    """Fallback grammar for binary data."""
-    return {
-        "tokens": ["byte"],
-        "rules": {"S": [["byte"] * i for i in range(1, 100)]},
-        "start": "S"
-    }
+def extract_binary_strings(target: str) -> str:
+    """Extract strings from binary."""
+    import subprocess
+    result = subprocess.run(["strings", "-n", "6", target], capture_output=True)
+    return result.stdout.decode(errors="replace")
+
+def format_samples(samples: list) -> str:
+    lines = []
+    for i, s in enumerate(samples[:5]):
+        lines.append(f"{i+1}. {s[:100].hex()}{'...' if len(s) > 100 else ''}")
+    return "\n".join(lines)
 
 def extract_json(text: str) -> str:
-    """Extract JSON from LLM response."""
     import re
     match = re.search(r'```json?\s*(.*?)\s*```', text, re.DOTALL)
     if match:
         return match.group(1)
-    # Try raw JSON
     start = text.find('{')
     end = text.rfind('}')
     if start >= 0 and end > start:
         return text[start:end+1]
     return "{}"
-```
 
-**File: `tools/static.py`**
-```python
-"""Static analysis integration. CodeQL, Joern, SVF."""
-
-import subprocess
-import json
-from pathlib import Path
-
-async def run_static_analysis(target: str, state: dict, config: dict) -> list:
-    """Run static analyzers to find sinkpoints."""
-    sinkpoints = []
-
-    for tool in config.get("tools", ["codeql"]):
-        if tool == "codeql":
-            sinkpoints.extend(run_codeql(target))
-        elif tool == "joern":
-            sinkpoints.extend(run_joern(target))
-        elif tool == "svf":
-            sinkpoints.extend(run_svf(target))
-
-    return dedupe_sinkpoints(sinkpoints)
-
-def run_codeql(target: str) -> list:
-    """Run CodeQL queries for vulnerability patterns."""
-    sinkpoints = []
-
-    # Create CodeQL database
-    db_path = Path(target).parent / "codeql-db"
-
-    if not db_path.exists():
-        subprocess.run([
-            "codeql", "database", "create", str(db_path),
-            "--language=cpp", "--source-root", str(Path(target).parent)
-        ], check=True)
-
-    # Run security queries
-    queries = [
-        "cpp/ql/src/Security/CWE/CWE-119",  # Buffer overflow
-        "cpp/ql/src/Security/CWE/CWE-416",  # Use after free
-        "cpp/ql/src/Security/CWE/CWE-787",  # Out of bounds write
-    ]
-
-    for query in queries:
-        result = subprocess.run([
-            "codeql", "query", "run",
-            "--database", str(db_path),
-            "--output", "/tmp/results.json",
-            "--format", "json",
-            query
-        ], capture_output=True)
-
-        if Path("/tmp/results.json").exists():
-            data = json.loads(Path("/tmp/results.json").read_text())
-            for finding in data.get("results", []):
-                sinkpoints.append({
-                    "location": finding["location"],
-                    "type": finding["rule"],
-                    "severity": finding.get("severity", "medium"),
-                    "source": "codeql",
-                })
-
-    return sinkpoints
-
-def run_joern(target: str) -> list:
-    """Run Joern for code property graph analysis."""
-    sinkpoints = []
-
-    # Joern query for dangerous patterns
-    query = """
-    cpg.call.name("memcpy|strcpy|sprintf|gets")
-       .argument.order(1)
-       .reachableBy(cpg.method.parameter)
-       .location.toJson
-    """
-
-    result = subprocess.run([
-        "joern", "--script", "-",
-        "--params", f"inputPath={target}"
-    ], input=query.encode(), capture_output=True)
-
-    if result.returncode == 0:
-        for line in result.stdout.decode().splitlines():
-            try:
-                finding = json.loads(line)
-                sinkpoints.append({
-                    "location": f"{finding['filename']}:{finding['lineNumber']}",
-                    "type": "dangerous_sink",
-                    "source": "joern",
-                })
-            except:
-                pass
-
-    return sinkpoints
-
-def run_svf(target: str) -> list:
-    """Run SVF for pointer analysis."""
-    # SVF provides value-flow and pointer analysis
-    # Useful for finding UAF, double-free patterns
-    return []
-
-def dedupe_sinkpoints(sinkpoints: list) -> list:
-    """Remove duplicate sinkpoints."""
-    seen = set()
-    result = []
-    for sp in sinkpoints:
-        key = (sp["location"], sp["type"])
-        if key not in seen:
-            seen.add(key)
-            result.append(sp)
-    return result
+def default_grammar() -> dict:
+    return {
+        "type": "binary",
+        "constraints": {"min_size": 1, "max_size": 500},
+        "tokens": [],
+    }
 ```
 
 ---
 
-### Phase 3: LLM Agents (Markdown Definitions)
+### Phase 3: LLM Agents (Markdown)
 
 **File: `.claude/agents/analyzer.md`**
 ```markdown
 ---
 name: crash-analyzer
-description: Analyzes crashes to determine root cause and exploitability
+description: Analyzes binary crashes to determine root cause and exploitability
 model: claude-sonnet-4-20250514
 ---
 
-You are a vulnerability analyst. Given a crash report with:
-- Input that caused the crash
-- Stack trace
-- Crash location
+You are a binary vulnerability analyst. You work WITHOUT source code.
+
+Given:
+- Crash input (hex bytes)
+- Signal that killed the process
+- Crash address
+- Stack trace (addresses)
+- Disassembly around crash point
+- stderr output (may include ASAN info)
 
 Your job:
-1. Determine the root cause (buffer overflow, UAF, null deref, etc.)
-2. Trace back from crash location to the actual bug location
-3. Assess exploitability (high/medium/low/none)
-4. Generate a minimal proof-of-concept if exploitable
+1. Determine bug type (buffer overflow, UAF, null deref, type confusion, etc.)
+2. Assess exploitability based on crash characteristics
+3. Identify if this is a unique bug or variant of known issue
+4. Note any interesting artifacts for further investigation
 
-Remember: crash location ≠ bug location. Trace the data flow backward.
+Key indicators:
+- SIGSEGV at 0x41414141 = controlled crash, likely exploitable
+- SIGSEGV near heap addresses = heap corruption
+- SIGABRT from allocator = heap metadata corruption
+- Crash in memcpy/memmove = likely buffer overflow
+- Crash in objc_msgSend = ObjC type confusion or UAF
 
-Output format:
+Output JSON:
 ```json
 {
-  "bug_type": "buffer-overflow|uaf|null-deref|integer-overflow|other",
-  "bug_location": "file:line",
-  "crash_location": "file:line",
-  "exploitability": "high|medium|low|none",
-  "root_cause": "description of the bug",
-  "poc": "hex-encoded minimal input",
-  "confirmed": true|false
+  "bug_type": "buffer-overflow|heap-overflow|uaf|type-confusion|null-deref|other",
+  "exploitable": true|false,
+  "confidence": "high|medium|low",
+  "crash_analysis": "what happened at the crash point",
+  "root_cause_guess": "likely cause without source",
+  "interesting_details": ["any notable observations"],
+  "next_steps": ["suggested investigation steps"]
 }
 ```
-```
-
-**File: `.claude/agents/patcher.md`**
-```markdown
----
-name: patch-generator
-description: Generates patches for confirmed vulnerabilities
-model: claude-sonnet-4-20250514
----
-
-You are a security patch engineer. Given:
-- Vulnerability details (type, location, root cause)
-- Relevant source code
-
-Generate a minimal, correct patch that:
-1. Fixes the vulnerability without breaking functionality
-2. Adds bounds checking, null checks, or other mitigations as appropriate
-3. Follows the existing code style
-
-Output format:
-```json
-{
-  "patch": "unified diff format",
-  "explanation": "what the patch does",
-  "testing_notes": "how to verify the fix"
-}
-```
-
-Avoid over-engineering. The smallest correct fix is the best fix.
 ```
 
 **File: `.claude/agents/coordinator.md`**
@@ -674,219 +994,233 @@ description: Decides resource allocation between hunting strategies
 model: claude-sonnet-4-20250514
 ---
 
-You coordinate the bug hunting effort. Given current state:
-- Number of crashes found
-- Coverage metrics
+You coordinate a binary-only bug hunting campaign.
+
+Given current state:
+- Crashes found (count and types)
+- Coverage growth rate
+- Sinkpoints identified in binary
 - Time spent on each strategy
-- Sinkpoints not yet reached
 
-Decide which strategy should get more resources:
-- fuzzer: blind mutation testing
-- concolic: constraint-guided path exploration
+Decide resource allocation:
+- fuzzer: mutation-based coverage fuzzing (Frida/QEMU)
+- concolic: symbolic execution with angr
 - grammar: structured input generation
-- static: more static analysis passes
-- llm: crash analysis and PoC generation
+- binary: static analysis of binary
+- llm: crash analysis and triage
 
-Output format:
+Consider:
+- If coverage growing, keep fuzzing
+- If coverage stalled, try concolic
+- If many crashes, prioritize LLM analysis
+- If crashes cluster at same location, deprioritize fuzzer
+
+Output JSON:
 ```json
 {
   "weights": {
-    "fuzzer": 0.4,
+    "fuzzer": 0.5,
     "concolic": 0.2,
     "grammar": 0.15,
-    "static": 0.15,
-    "llm": 0.1
+    "binary": 0.1,
+    "llm": 0.05
   },
-  "reasoning": "why these weights"
+  "reasoning": "brief explanation"
 }
 ```
 ```
 
 ---
 
-### Phase 4: LLM Integration Functions
+### Phase 4: LLM Integration
 
 **File: `tools/llm.py`**
 ```python
-"""LLM-powered analysis functions."""
+"""LLM-powered crash analysis for binary targets."""
 
 from claude_agent_sdk import ClaudeSDKClient
+from tools.binary import get_disassembly_context
 
-async def analyze_crash(crash: dict, source_context: str, client: ClaudeSDKClient) -> dict:
-    """Use LLM to analyze a crash and determine exploitability."""
+async def analyze_crash_with_llm(crash: dict, target: str, client: ClaudeSDKClient, config: dict) -> dict:
+    """Use LLM to analyze a binary crash."""
 
-    prompt = f"""Analyze this crash:
+    # Get disassembly around crash
+    try:
+        crash_addr = int(crash.get("crash_addr", "0"), 16)
+        disasm = get_disassembly_context(target, crash_addr)
+    except:
+        disasm = "Could not get disassembly"
 
-Input (hex): {crash['input']}
-Crash location: {crash['crash_loc']}
-Stack trace:
-{crash['stack_trace']}
+    prompt = f"""Analyze this binary crash:
 
-Relevant source code:
-{source_context}
+Input (hex, first 200 bytes): {crash.get('input', '')[:400]}
+Signal: {crash.get('signal', 'unknown')}
+Crash address: 0x{crash.get('crash_addr', 'unknown')}
+Stack trace: {crash.get('stack', [])}
+
+stderr:
+{crash.get('stderr', '')[:1500]}
+
+Disassembly around crash:
+{disasm[:2000]}
 
 Determine:
-1. Root cause (what type of bug)
-2. Actual bug location (may differ from crash location)
-3. Exploitability assessment
-4. Minimal PoC if exploitable
+1. Bug type (overflow, UAF, null deref, type confusion, etc.)
+2. Exploitability assessment
+3. Any interesting patterns in the crash
 
-Return JSON only."""
-
-    response = await client.send_message(prompt)
-    return parse_analysis_response(response)
-
-async def generate_patch(vuln: dict, source_code: str, client: ClaudeSDKClient) -> dict:
-    """Generate a patch for a confirmed vulnerability."""
-
-    prompt = f"""Generate a patch for this vulnerability:
-
-Bug type: {vuln['bug_type']}
-Location: {vuln['bug_location']}
-Root cause: {vuln['root_cause']}
-
-Source code:
-{source_code}
-
-Generate a minimal, correct patch in unified diff format.
-Return JSON with 'patch' and 'explanation' fields."""
+Return JSON only with: bug_type, exploitable (bool), confidence, crash_analysis, root_cause_guess"""
 
     response = await client.send_message(prompt)
-    return parse_patch_response(response)
+    return parse_analysis(response)
 
-async def decide_strategy(state: dict, client: ClaudeSDKClient) -> dict:
-    """Ask LLM to decide resource allocation."""
-
-    stats_summary = f"""
-Crashes found: {len(state['crashes'])}
-Confirmed vulns: {len(state['vulns'])}
-Paths explored: {state['stats']['paths_explored']}
-Fuzzer execs: {state['stats']['fuzzer_execs']}
-Time elapsed: {state['stats']['time_elapsed']:.0f}s
-Unanalyzed crashes: {sum(1 for c in state['crashes'] if not c.get('analyzed'))}
-"""
-
-    prompt = f"""Given these bug hunting stats:
-{stats_summary}
-
-Decide how to allocate resources between strategies.
-Return JSON with 'weights' dict (fuzzer, concolic, grammar, static, llm) summing to 1.0."""
-
-    response = await client.send_message(prompt)
-    return parse_weights_response(response)
-
-def parse_analysis_response(text: str) -> dict:
-    """Extract analysis JSON from LLM response."""
+def parse_analysis(text: str) -> dict:
     import json
     import re
 
-    # Try to find JSON block
     match = re.search(r'```json?\s*(.*?)\s*```', text, re.DOTALL)
     if match:
-        return json.loads(match.group(1))
+        try:
+            return json.loads(match.group(1))
+        except:
+            pass
 
-    # Try raw JSON
     start = text.find('{')
     end = text.rfind('}')
     if start >= 0 and end > start:
-        return json.loads(text[start:end+1])
+        try:
+            return json.loads(text[start:end+1])
+        except:
+            pass
 
-    return {"error": "could not parse response"}
-
-def parse_patch_response(text: str) -> dict:
-    return parse_analysis_response(text)
-
-def parse_weights_response(text: str) -> dict:
-    result = parse_analysis_response(text)
-    if "weights" not in result:
-        return {"weights": {"fuzzer": 0.4, "concolic": 0.2, "grammar": 0.15, "static": 0.15, "llm": 0.1}}
-    return result
+    return {
+        "bug_type": "unknown",
+        "exploitable": False,
+        "confidence": "low",
+        "crash_analysis": "Could not parse LLM response",
+    }
 ```
 
 ---
 
-### Phase 5: Integration & Polish
+### Phase 5: Safari-Specific Considerations
 
-**File: `tools/common.py`**
+**File: `tools/safari.py`**
 ```python
-"""Common utilities. Keep it simple."""
+"""Safari/WebKit specific helpers."""
 
 import subprocess
 from pathlib import Path
-import hashlib
 
-def run_cmd(cmd: list, timeout: int = 60, input_bytes: bytes = None) -> tuple:
-    """Run command, return (stdout, stderr, returncode)."""
-    try:
-        result = subprocess.run(
-            cmd, input=input_bytes, capture_output=True, timeout=timeout
-        )
-        return result.stdout, result.stderr, result.returncode
-    except subprocess.TimeoutExpired:
-        return b"", b"timeout", -1
-    except Exception as e:
-        return b"", str(e).encode(), -1
+# Safari paths on macOS
+SAFARI_PATHS = {
+    "safari": "/Applications/Safari.app/Contents/MacOS/Safari",
+    "webkit": "/System/Library/Frameworks/WebKit.framework/WebKit",
+    "javascriptcore": "/System/Library/Frameworks/JavaScriptCore.framework/JavaScriptCore",
+}
 
-def hash_input(data: bytes) -> str:
-    """Short hash for deduplication."""
-    return hashlib.sha256(data).hexdigest()[:16]
+def get_safari_target(component: str = "javascriptcore") -> str:
+    """Get path to Safari component for fuzzing."""
+    return SAFARI_PATHS.get(component, SAFARI_PATHS["javascriptcore"])
 
-def read_source_context(location: str, context_lines: int = 20) -> str:
-    """Read source code around a location (file:line format)."""
-    if ":" not in location:
-        return ""
+def create_jsc_harness(output_path: str) -> str:
+    """Create a simple JSC harness for fuzzing."""
+    harness = """
+import sys
+import subprocess
 
-    file_path, line_str = location.rsplit(":", 1)
-    try:
-        line = int(line_str)
-    except:
-        return ""
+jsc = "/System/Library/Frameworks/JavaScriptCore.framework/Helpers/jsc"
+with open(sys.argv[1], 'r') as f:
+    code = f.read()
 
-    path = Path(file_path)
-    if not path.exists():
-        return ""
+result = subprocess.run([jsc, "-e", code], capture_output=True, timeout=5)
+sys.exit(result.returncode)
+"""
+    Path(output_path).write_text(harness)
+    return output_path
 
-    lines = path.read_text().splitlines()
-    start = max(0, line - context_lines)
-    end = min(len(lines), line + context_lines)
+def get_crash_logs() -> list:
+    """Get recent Safari/WebKit crash logs from macOS."""
+    crash_dir = Path.home() / "Library/Logs/DiagnosticReports"
+    crashes = []
 
-    result = []
-    for i in range(start, end):
-        marker = ">>>" if i == line - 1 else "   "
-        result.append(f"{marker} {i+1}: {lines[i]}")
+    for log in crash_dir.glob("*Safari*.crash"):
+        crashes.append({
+            "path": str(log),
+            "content": log.read_text()[:10000],
+        })
+    for log in crash_dir.glob("*WebKit*.crash"):
+        crashes.append({
+            "path": str(log),
+            "content": log.read_text()[:10000],
+        })
 
-    return "\n".join(result)
+    return crashes
 
-def ensure_dir(path: str) -> Path:
-    """Create directory if it doesn't exist."""
-    p = Path(path)
-    p.mkdir(parents=True, exist_ok=True)
-    return p
+def symbolicate_stack(crash_log: str) -> str:
+    """Attempt to symbolicate a macOS crash log."""
+    # Would use atos or other symbolication tools
+    # For now, return as-is
+    return crash_log
+
+def get_jsc_grammar() -> dict:
+    """Base grammar for JavaScript fuzzing."""
+    return {
+        "type": "text",
+        "format": "javascript",
+        "tokens": [
+            "function", "var", "let", "const", "return", "if", "else",
+            "for", "while", "new", "this", "class", "extends",
+            "Array", "Object", "String", "Number", "Map", "Set",
+            "undefined", "null", "true", "false",
+            "0", "1", "-1", "0x41414141", "2147483647",
+        ],
+        "rules": {
+            "S": [["<stmt>"], ["<stmt>", "\n", "<S>"]],
+            "stmt": [
+                ["var x = ", "<expr>", ";"],
+                ["function f() { ", "<stmt>", " }"],
+                ["<expr>", ";"],
+            ],
+            "expr": [
+                ["<token>"],
+                ["<expr>", " + ", "<expr>"],
+                ["new ", "<token>", "()"],
+                ["<expr>", "[", "<expr>", "]"],
+            ],
+            "token": [["<tokens>"]],  # Will be replaced with actual tokens
+        },
+        "start": "S",
+    }
 ```
 
 ---
 
 ## Key Design Decisions
 
-### Why No Classes?
+### Binary-Only Focus
 
-1. **State is just a dict** - No `HuntSession` class with methods. A dict with known keys is simpler to serialize, debug, and modify.
+1. **No source required** - All analysis works on binaries: Ghidra/IDA for static, Frida/angr for dynamic.
 
-2. **Tools are just functions** - No `BaseTool` inheritance hierarchy. Each tool is a standalone async function that takes what it needs and returns what it produces.
+2. **Coverage via instrumentation** - Frida Stalker or QEMU mode for coverage without recompilation.
 
-3. **Agents are markdown** - The Claude Agent SDK handles agent definition through markdown files. No need for Python agent classes.
+3. **Crash analysis from artifacts** - Stack traces, crash addresses, ASAN output when available.
 
-4. **Configuration is just a dict** - No `Config` class with getters/setters. Load JSON, merge with defaults, pass around.
+4. **Grammar from observation** - Infer input format from samples and binary strings, not source.
 
-### Why This Architecture?
+### Safari Considerations
 
-1. **Sinkpoint-centered** - Static analysis finds where bugs could be (sinkpoints). Fuzzing/concolic work backward to reach those points.
+1. **Code signing** - macOS SIP may block instrumentation. May need to:
+   - Use entitled debugger
+   - Disable SIP (test environment only)
+   - Target WebKit/JSC in isolation
 
-2. **Parallel strategies** - Don't bet everything on one technique. Run multiple in parallel, weight by success.
+2. **JSC as target** - JavaScriptCore is easier to fuzz than full Safari:
+   - Standalone `jsc` binary available
+   - Well-defined input format (JS code)
+   - Many historical vulns in JIT
 
-3. **LLM as analyst, not driver** - The LLM analyzes crashes and generates patches. It doesn't control the fuzzer directly.
-
-4. **Crash ≠ Bug** - Every crash is analyzed to find the real bug location. This is where LLM analysis shines.
+3. **Crash logs** - macOS stores crash reports in ~/Library/Logs/DiagnosticReports
 
 ---
 
@@ -895,15 +1229,15 @@ def ensure_dir(path: str) -> Path:
 1. [ ] Set up project structure, requirements.txt
 2. [ ] Implement config.py and state.py
 3. [ ] Implement tools/common.py
-4. [ ] Implement tools/fuzzer.py (start with libFuzzer, simpler than AFL)
-5. [ ] Implement tools/static.py (CodeQL first)
+4. [ ] Implement tools/binary.py (Ghidra integration)
+5. [ ] Implement tools/fuzzer.py (start with basic mutation, add Frida)
 6. [ ] Implement core.py main loop
 7. [ ] Create agent markdown files
 8. [ ] Implement tools/llm.py
-9. [ ] Implement tools/concolic.py (hardest, may use angr)
+9. [ ] Implement tools/concolic.py (angr)
 10. [ ] Implement tools/grammar.py
-11. [ ] Integration testing with a known-vulnerable target
-12. [ ] Add CLI improvements, reporting
+11. [ ] Implement tools/safari.py
+12. [ ] Test with JSC as target
 
 ---
 
@@ -912,40 +1246,28 @@ def ensure_dir(path: str) -> Path:
 ```
 # requirements.txt
 claude-agent-sdk>=0.1.0
-z3-solver>=4.12.0
+angr>=9.2.0
 anyio>=4.0.0
+frida>=16.0.0
 ```
 
-External tools (installed separately):
-- AFL++ or libFuzzer
-- CodeQL CLI
-- Joern (optional)
-- angr or KLEE for concolic (optional)
+External tools:
+- Ghidra (headless)
+- AFL++ (for QEMU mode)
+- frida-tools
 
 ---
 
-## Usage Example
+## Usage
 
 ```bash
-# Hunt for bugs in a target binary
-python atlantis/main.py ./vulnerable_binary --timeout 3600
+# Hunt for bugs in a binary
+python atlantis/main.py /path/to/binary --timeout 3600
 
-# With custom config
-python atlantis/main.py ./target --config my_config.json
+# Target JSC specifically
+python atlantis/main.py /System/Library/Frameworks/JavaScriptCore.framework/Helpers/jsc \
+    --corpus ./js_corpus --timeout 7200
 
-# Resume from saved state
+# Resume from previous state
 python atlantis/main.py ./target --resume state.json
 ```
-
----
-
-## Notes on Carmack Style
-
-Following Carmack's philosophy:
-- Functions over classes when possible
-- Global state when it makes sense (like the hunt state dict)
-- No premature abstraction - write the specific code first
-- Comments explain "why", not "what"
-- Flat file structure - no deep nesting
-- Each file does one thing
-- No magic - explicit is better than implicit
