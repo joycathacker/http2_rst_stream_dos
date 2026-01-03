@@ -10,13 +10,26 @@
 
 ---
 
-## Target: Binary-Only (Safari, WebKit, etc.)
+## Target: WebKit (Source Available) + Safari (Binary-Only)
 
-This design assumes **no source code access**. We work with:
-- Stripped binaries
-- Disassembly (Ghidra, IDA)
-- Dynamic instrumentation (Frida, DynamoRIO)
-- Crash logs and symbolicated stack traces
+**WebKit is open source.** This gives us huge advantages:
+- Build with ASAN/MSAN/UBSAN for bug detection
+- Compile with coverage instrumentation (libFuzzer, AFL)
+- Use source-level static analysis (CodeQL)
+- Full debug symbols for crash analysis
+- Direct harness integration
+
+For Safari-specific testing (App Store binary), we fall back to binary-only techniques.
+
+### Build Strategy
+
+```bash
+# Build WebKit with fuzzing support
+Tools/Scripts/build-webkit --release --asan
+
+# Or for libFuzzer integration
+cmake -DENABLE_FUZZER=ON -DASAN=ON ...
+```
 
 ---
 
@@ -28,14 +41,20 @@ atlantis/
 ├── config.py            # Simple dict-based configuration
 ├── core.py              # Core loop: schedule → run → collect → decide
 ├── tools/
-│   ├── fuzzer.py        # Frida-based coverage fuzzer, crash collection
-│   ├── concolic.py      # angr-based symbolic execution on binary
-│   ├── grammar.py       # Grammar inference from samples + LLM
-│   ├── binary.py        # Ghidra/IDA integration, disassembly, sinkpoints
+│   ├── fuzzer.py        # libFuzzer/AFL integration with coverage
+│   ├── webkit.py        # WebKit build, harness management
+│   ├── concolic.py      # Symbolic execution (source-aware when possible)
+│   ├── grammar.py       # JS/HTML grammar generation
+│   ├── static.py        # CodeQL on WebKit source
+│   ├── binary.py        # Fallback: Ghidra/Frida for Safari binary
 │   └── common.py        # Shared utilities (file ops, process mgmt)
 ├── agents/
-│   ├── analyzer.md      # LLM agent: crash triage, root cause from disasm
+│   ├── analyzer.md      # LLM agent: crash triage with source context
 │   └── coordinator.md   # LLM agent: resource allocation decisions
+├── harnesses/           # WebKit fuzzing harnesses
+│   ├── jsc_harness.cpp  # JavaScriptCore fuzzer
+│   ├── dom_harness.cpp  # DOM/HTML parser fuzzer
+│   └── css_harness.cpp  # CSS parser fuzzer
 └── state.py             # Simple state: dict + JSON persistence
 ```
 
@@ -287,7 +306,433 @@ def hash_input(data: bytes) -> str:
 
 ---
 
-### Phase 2: Binary-Only Tool Implementations
+### Phase 2: WebKit Source Tools
+
+**File: `tools/webkit.py`**
+```python
+"""WebKit build and harness management."""
+
+import subprocess
+from pathlib import Path
+
+WEBKIT_ROOT = None  # Set via config or auto-detect
+
+def find_webkit_root() -> Path:
+    """Find WebKit source directory."""
+    candidates = [
+        Path.home() / "WebKit",
+        Path("/src/WebKit"),
+        Path.cwd() / "WebKit",
+    ]
+    for p in candidates:
+        if (p / "Source/JavaScriptCore").exists():
+            return p
+    return None
+
+def build_webkit(config: dict) -> dict:
+    """Build WebKit with fuzzing instrumentation."""
+    root = find_webkit_root()
+    if not root:
+        return {"error": "WebKit source not found"}
+
+    build_type = config.get("build_type", "release")
+    sanitizers = config.get("sanitizers", ["asan"])
+
+    # Build command
+    cmd = [str(root / "Tools/Scripts/build-webkit")]
+
+    if build_type == "release":
+        cmd.append("--release")
+    else:
+        cmd.append("--debug")
+
+    for san in sanitizers:
+        if san == "asan":
+            cmd.append("--asan")
+        elif san == "msan":
+            cmd.append("--msan")
+        elif san == "ubsan":
+            cmd.append("--ubsan")
+
+    result = subprocess.run(cmd, cwd=root, capture_output=True)
+
+    return {
+        "success": result.returncode == 0,
+        "build_dir": str(root / f"WebKitBuild/{build_type.title()}"),
+        "stderr": result.stderr.decode()[:2000],
+    }
+
+def get_jsc_binary(config: dict) -> str:
+    """Get path to built JSC binary."""
+    root = find_webkit_root()
+    if not root:
+        return None
+
+    build_type = config.get("build_type", "release")
+    jsc = root / f"WebKitBuild/{build_type.title()}/bin/jsc"
+
+    if jsc.exists():
+        return str(jsc)
+    return None
+
+def create_libfuzzer_harness(target: str, output_dir: Path) -> str:
+    """Generate libFuzzer harness for WebKit component."""
+
+    if target == "jsc":
+        harness = '''
+#include <JavaScriptCore/JavaScript.h>
+#include <stdint.h>
+#include <stddef.h>
+
+extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+    // Create null-terminated string
+    char* code = (char*)malloc(size + 1);
+    memcpy(code, data, size);
+    code[size] = '\\0';
+
+    JSGlobalContextRef ctx = JSGlobalContextCreate(NULL);
+    JSStringRef script = JSStringCreateWithUTF8CString(code);
+
+    JSValueRef exception = NULL;
+    JSEvaluateScript(ctx, script, NULL, NULL, 0, &exception);
+
+    JSStringRelease(script);
+    JSGlobalContextRelease(ctx);
+    free(code);
+
+    return 0;
+}
+'''
+    elif target == "html":
+        harness = '''
+// HTML/DOM parser harness
+#include <WebCore/HTMLParser.h>
+#include <stdint.h>
+
+extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+    String html = String::fromUTF8(data, size);
+    // Parse HTML...
+    return 0;
+}
+'''
+    elif target == "css":
+        harness = '''
+// CSS parser harness
+#include <WebCore/CSSParser.h>
+#include <stdint.h>
+
+extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+    String css = String::fromUTF8(data, size);
+    CSSParser parser;
+    parser.parseSheet(css);
+    return 0;
+}
+'''
+    else:
+        return None
+
+    harness_path = output_dir / f"{target}_harness.cpp"
+    harness_path.write_text(harness)
+    return str(harness_path)
+
+def compile_harness(harness_path: str, webkit_build: str, output: str) -> bool:
+    """Compile a libFuzzer harness against WebKit."""
+    cmd = [
+        "clang++",
+        "-fsanitize=fuzzer,address",
+        "-I", f"{webkit_build}/include",
+        "-L", f"{webkit_build}/lib",
+        "-lJavaScriptCore",
+        harness_path,
+        "-o", output
+    ]
+    result = subprocess.run(cmd, capture_output=True)
+    return result.returncode == 0
+```
+
+**File: `tools/static.py`**
+```python
+"""Static analysis on WebKit source with CodeQL."""
+
+import subprocess
+import json
+from pathlib import Path
+
+async def run_codeql_analysis(webkit_root: str, config: dict) -> list:
+    """Run CodeQL on WebKit source to find vulnerabilities."""
+    findings = []
+    db_path = Path(webkit_root) / ".codeql-db"
+
+    # Create database if needed
+    if not db_path.exists():
+        print("[*] Creating CodeQL database (this takes a while)...")
+        subprocess.run([
+            "codeql", "database", "create", str(db_path),
+            "--language=cpp",
+            "--source-root", webkit_root,
+            "--overwrite"
+        ], check=True, timeout=3600)
+
+    # Security queries to run
+    queries = [
+        # Memory safety
+        ("cpp/ql/src/Security/CWE/CWE-119", "buffer-access"),
+        ("cpp/ql/src/Security/CWE/CWE-416", "use-after-free"),
+        ("cpp/ql/src/Security/CWE/CWE-787", "out-of-bounds-write"),
+        ("cpp/ql/src/Security/CWE/CWE-125", "out-of-bounds-read"),
+        # Type confusion (common in JS engines)
+        ("cpp/ql/src/Security/CWE/CWE-843", "type-confusion"),
+        # Integer issues
+        ("cpp/ql/src/Security/CWE/CWE-190", "integer-overflow"),
+        ("cpp/ql/src/Security/CWE/CWE-191", "integer-underflow"),
+    ]
+
+    for query_path, vuln_type in queries:
+        result_file = f"/tmp/codeql_{vuln_type}.sarif"
+
+        result = subprocess.run([
+            "codeql", "database", "analyze", str(db_path),
+            query_path,
+            "--format=sarif-latest",
+            "--output", result_file
+        ], capture_output=True)
+
+        if Path(result_file).exists():
+            sarif = json.loads(Path(result_file).read_text())
+            for run in sarif.get("runs", []):
+                for finding in run.get("results", []):
+                    loc = finding.get("locations", [{}])[0]
+                    phys = loc.get("physicalLocation", {})
+                    findings.append({
+                        "type": vuln_type,
+                        "file": phys.get("artifactLocation", {}).get("uri", ""),
+                        "line": phys.get("region", {}).get("startLine", 0),
+                        "message": finding.get("message", {}).get("text", ""),
+                        "severity": finding.get("level", "warning"),
+                    })
+
+    return findings
+
+def find_dangerous_patterns(webkit_root: str) -> list:
+    """Quick grep-based search for dangerous patterns."""
+    patterns = [
+        # Type confusion indicators
+        (r"static_cast<.*>\(.*->cell\(\)", "potential-type-confusion"),
+        (r"jsDynamicCast<", "dynamic-cast-check-needed"),
+        # Memory issues
+        (r"memcpy\(.*,.*,.*size", "unchecked-memcpy"),
+        (r"realloc\(", "realloc-use"),
+        # JIT-specific
+        (r"emitGetVirtualRegister", "jit-register-access"),
+        (r"speculateCell", "jit-speculation"),
+    ]
+
+    findings = []
+    source_dirs = ["Source/JavaScriptCore", "Source/WebCore", "Source/WTF"]
+
+    for pattern, vuln_type in patterns:
+        for src_dir in source_dirs:
+            full_path = Path(webkit_root) / src_dir
+            if not full_path.exists():
+                continue
+
+            result = subprocess.run(
+                ["grep", "-rn", "-E", pattern, str(full_path)],
+                capture_output=True
+            )
+
+            for line in result.stdout.decode().splitlines()[:50]:  # Limit
+                if ":" in line:
+                    parts = line.split(":", 2)
+                    if len(parts) >= 2:
+                        findings.append({
+                            "type": vuln_type,
+                            "file": parts[0],
+                            "line": int(parts[1]) if parts[1].isdigit() else 0,
+                            "match": parts[2] if len(parts) > 2 else "",
+                        })
+
+    return findings
+```
+
+**File: `tools/fuzzer.py`** (Updated for source-based fuzzing)
+```python
+"""Fuzzing with libFuzzer/AFL on instrumented WebKit builds."""
+
+import subprocess
+import tempfile
+from pathlib import Path
+from tools.webkit import get_jsc_binary
+
+async def run_fuzzer(target: str, state: dict, config: dict) -> list:
+    """Run fuzzing iteration on WebKit component."""
+    crashes = []
+
+    # Prefer source-instrumented binary if available
+    jsc = get_jsc_binary(config)
+    if jsc and config.get("use_source_build", True):
+        crashes = await fuzz_with_libfuzzer(jsc, state, config)
+    else:
+        # Fall back to binary-only
+        crashes = await fuzz_binary_only(target, state, config)
+
+    return crashes
+
+async def fuzz_with_libfuzzer(binary: str, state: dict, config: dict) -> list:
+    """Run libFuzzer on ASAN-instrumented binary."""
+    crashes = []
+
+    with tempfile.TemporaryDirectory() as workdir:
+        workdir = Path(workdir)
+        corpus_dir = workdir / "corpus"
+        crash_dir = workdir / "crashes"
+        corpus_dir.mkdir()
+        crash_dir.mkdir()
+
+        # Seed corpus
+        seed_corpus(corpus_dir, state)
+
+        # libFuzzer command
+        cmd = [
+            binary,
+            str(corpus_dir),
+            f"-artifact_prefix={crash_dir}/",
+            f"-max_total_time={config.get('timeout_per_run', 60)}",
+            "-print_final_stats=1",
+            "-detect_leaks=0",  # Often too noisy
+        ]
+
+        # Add dictionary if we have one
+        if state.get("grammar", {}).get("tokens"):
+            dict_path = workdir / "dict.txt"
+            with open(dict_path, "w") as f:
+                for token in state["grammar"]["tokens"][:100]:
+                    f.write(f'"{token}"\n')
+            cmd.append(f"-dict={dict_path}")
+
+        env = {
+            "ASAN_OPTIONS": "abort_on_error=1:detect_leaks=0",
+            "UBSAN_OPTIONS": "print_stacktrace=1",
+        }
+
+        proc = subprocess.Popen(
+            cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            env={**subprocess.os.environ, **env}
+        )
+
+        try:
+            stdout, stderr = proc.communicate(timeout=config.get("timeout_per_run", 60) + 10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            stdout, stderr = proc.communicate()
+
+        # Parse fuzzer output
+        stats = parse_libfuzzer_stats(stderr.decode())
+        state["stats"]["fuzzer_execs"] += stats.get("execs", 0)
+
+        # Collect crashes (libFuzzer saves to artifact_prefix)
+        for crash_file in crash_dir.glob("*"):
+            crash_input = crash_file.read_bytes()
+            crash_info = analyze_crash(binary, crash_input, stderr.decode())
+            crashes.append(crash_info)
+
+        # Update corpus with new coverage
+        for new_input in corpus_dir.glob("*"):
+            h = hash_input(new_input.read_bytes())
+            if h not in state.get("corpus", []):
+                state["corpus"].append(h)
+
+    return crashes
+
+def analyze_crash(binary: str, input_bytes: bytes, fuzzer_output: str) -> dict:
+    """Analyze a crash with ASAN output."""
+    import hashlib
+    import re
+
+    crash_info = {
+        "input_hash": hashlib.sha256(input_bytes).hexdigest()[:16],
+        "input": input_bytes.hex()[:2000],  # Truncate large inputs
+    }
+
+    # Parse ASAN output
+    asan_match = re.search(
+        r'==\d+==ERROR: AddressSanitizer: (\S+)',
+        fuzzer_output
+    )
+    if asan_match:
+        crash_info["bug_type"] = asan_match.group(1)
+
+    # Extract crash location
+    loc_match = re.search(
+        r'#0 0x[0-9a-f]+ in (\S+) (\S+:\d+)',
+        fuzzer_output
+    )
+    if loc_match:
+        crash_info["function"] = loc_match.group(1)
+        crash_info["location"] = loc_match.group(2)
+
+    # Extract full stack
+    stack = []
+    for m in re.finditer(r'#(\d+) 0x[0-9a-f]+ in (\S+)', fuzzer_output):
+        stack.append({"frame": int(m.group(1)), "function": m.group(2)})
+    crash_info["stack"] = stack[:20]
+
+    crash_info["asan_output"] = fuzzer_output[:3000]
+
+    return crash_info
+
+def parse_libfuzzer_stats(output: str) -> dict:
+    """Parse libFuzzer statistics."""
+    import re
+    stats = {}
+
+    execs_match = re.search(r'stat::number_of_executed_units:\s*(\d+)', output)
+    if execs_match:
+        stats["execs"] = int(execs_match.group(1))
+
+    cov_match = re.search(r'cov:\s*(\d+)', output)
+    if cov_match:
+        stats["coverage"] = int(cov_match.group(1))
+
+    return stats
+
+def seed_corpus(corpus_dir: Path, state: dict):
+    """Seed corpus with existing inputs and JS samples."""
+    # From state
+    for i, h in enumerate(state.get("corpus", [])[:100]):
+        try:
+            (corpus_dir / f"seed_{i}").write_bytes(bytes.fromhex(h))
+        except:
+            pass
+
+    # Default JS seeds if empty
+    if not any(corpus_dir.iterdir()):
+        js_seeds = [
+            b"1+1",
+            b"function f() { return 42; }",
+            b"var x = [1,2,3]; x[0]",
+            b"new Array(100)",
+            b"'test'.length",
+            b"({a:1, b:2})",
+            b"for(var i=0;i<10;i++){}",
+        ]
+        for i, seed in enumerate(js_seeds):
+            (corpus_dir / f"js_seed_{i}").write_bytes(seed)
+
+def hash_input(data: bytes) -> str:
+    import hashlib
+    return hashlib.sha256(data).hexdigest()[:16]
+
+# Keep binary-only fallback
+async def fuzz_binary_only(target: str, state: dict, config: dict) -> list:
+    """Fallback to binary fuzzing (Frida/QEMU)."""
+    # ... (previous implementation)
+    return []
+```
+
+---
+
+### Phase 2b: Binary-Only Tools (Fallback)
 
 **File: `tools/binary.py`**
 ```python
@@ -1103,94 +1548,128 @@ def parse_analysis(text: str) -> dict:
 
 ---
 
-### Phase 5: Safari-Specific Considerations
+### Phase 5: LLM Integration (Source-Aware)
 
-**File: `tools/safari.py`**
+**File: `tools/llm.py`**
 ```python
-"""Safari/WebKit specific helpers."""
+"""LLM-powered crash analysis with source context."""
 
-import subprocess
+from claude_agent_sdk import ClaudeSDKClient
+from tools.webkit import find_webkit_root
 from pathlib import Path
 
-# Safari paths on macOS
-SAFARI_PATHS = {
-    "safari": "/Applications/Safari.app/Contents/MacOS/Safari",
-    "webkit": "/System/Library/Frameworks/WebKit.framework/WebKit",
-    "javascriptcore": "/System/Library/Frameworks/JavaScriptCore.framework/JavaScriptCore",
-}
+async def analyze_crash_with_llm(crash: dict, target: str, client: ClaudeSDKClient, config: dict) -> dict:
+    """Analyze crash with full source context when available."""
 
-def get_safari_target(component: str = "javascriptcore") -> str:
-    """Get path to Safari component for fuzzing."""
-    return SAFARI_PATHS.get(component, SAFARI_PATHS["javascriptcore"])
+    # Get source context if we have WebKit
+    source_context = ""
+    webkit_root = find_webkit_root()
 
-def create_jsc_harness(output_path: str) -> str:
-    """Create a simple JSC harness for fuzzing."""
-    harness = """
-import sys
-import subprocess
+    if webkit_root and crash.get("location"):
+        source_context = get_source_context(webkit_root, crash["location"])
 
-jsc = "/System/Library/Frameworks/JavaScriptCore.framework/Helpers/jsc"
-with open(sys.argv[1], 'r') as f:
-    code = f.read()
+    prompt = f"""Analyze this WebKit/JSC crash:
 
-result = subprocess.run([jsc, "-e", code], capture_output=True, timeout=5)
-sys.exit(result.returncode)
-"""
-    Path(output_path).write_text(harness)
-    return output_path
+**Crash Info:**
+Bug type: {crash.get('bug_type', 'unknown')}
+Function: {crash.get('function', 'unknown')}
+Location: {crash.get('location', 'unknown')}
 
-def get_crash_logs() -> list:
-    """Get recent Safari/WebKit crash logs from macOS."""
-    crash_dir = Path.home() / "Library/Logs/DiagnosticReports"
-    crashes = []
+**Stack trace:**
+{format_stack(crash.get('stack', []))}
 
-    for log in crash_dir.glob("*Safari*.crash"):
-        crashes.append({
-            "path": str(log),
-            "content": log.read_text()[:10000],
-        })
-    for log in crash_dir.glob("*WebKit*.crash"):
-        crashes.append({
-            "path": str(log),
-            "content": log.read_text()[:10000],
-        })
+**ASAN output:**
+{crash.get('asan_output', '')[:2000]}
 
-    return crashes
+**Source context:**
+{source_context[:3000] if source_context else 'Source not available'}
 
-def symbolicate_stack(crash_log: str) -> str:
-    """Attempt to symbolicate a macOS crash log."""
-    # Would use atos or other symbolication tools
-    # For now, return as-is
-    return crash_log
+**Input (first 100 bytes hex):**
+{crash.get('input', '')[:200]}
 
-def get_jsc_grammar() -> dict:
-    """Base grammar for JavaScript fuzzing."""
+Analyze:
+1. Root cause - what triggered this bug?
+2. Bug class - buffer overflow, UAF, type confusion, etc.
+3. Exploitability - can this be weaponized?
+4. Similar bugs - does this resemble known vulnerability patterns in WebKit?
+
+Return JSON: {{
+  "bug_type": "...",
+  "root_cause": "...",
+  "exploitable": true/false,
+  "confidence": "high/medium/low",
+  "similar_vulns": ["CVE-XXXX-XXXX if similar"],
+  "next_steps": ["investigation suggestions"]
+}}"""
+
+    response = await client.send_message(prompt)
+    return parse_analysis(response)
+
+def get_source_context(webkit_root: Path, location: str, context: int = 30) -> str:
+    """Get source code around a crash location."""
+    if ":" not in location:
+        return ""
+
+    # Parse file:line format
+    file_path, line_str = location.rsplit(":", 1)
+    try:
+        line = int(line_str)
+    except:
+        return ""
+
+    # Find the file in WebKit
+    full_path = webkit_root / file_path
+    if not full_path.exists():
+        # Try searching
+        matches = list(webkit_root.glob(f"**/{Path(file_path).name}"))
+        if matches:
+            full_path = matches[0]
+        else:
+            return f"Could not find {file_path}"
+
+    try:
+        lines = full_path.read_text().splitlines()
+        start = max(0, line - context)
+        end = min(len(lines), line + context)
+
+        result = []
+        for i in range(start, end):
+            marker = ">>> " if i == line - 1 else "    "
+            result.append(f"{marker}{i+1:4d}: {lines[i]}")
+        return "\n".join(result)
+    except:
+        return ""
+
+def format_stack(stack: list) -> str:
+    lines = []
+    for frame in stack[:15]:
+        lines.append(f"  #{frame.get('frame', '?')} {frame.get('function', 'unknown')}")
+    return "\n".join(lines)
+
+def parse_analysis(text: str) -> dict:
+    import json
+    import re
+
+    match = re.search(r'```json?\s*(.*?)\s*```', text, re.DOTALL)
+    if match:
+        try:
+            return json.loads(match.group(1))
+        except:
+            pass
+
+    start = text.find('{')
+    end = text.rfind('}')
+    if start >= 0 and end > start:
+        try:
+            return json.loads(text[start:end+1])
+        except:
+            pass
+
     return {
-        "type": "text",
-        "format": "javascript",
-        "tokens": [
-            "function", "var", "let", "const", "return", "if", "else",
-            "for", "while", "new", "this", "class", "extends",
-            "Array", "Object", "String", "Number", "Map", "Set",
-            "undefined", "null", "true", "false",
-            "0", "1", "-1", "0x41414141", "2147483647",
-        ],
-        "rules": {
-            "S": [["<stmt>"], ["<stmt>", "\n", "<S>"]],
-            "stmt": [
-                ["var x = ", "<expr>", ";"],
-                ["function f() { ", "<stmt>", " }"],
-                ["<expr>", ";"],
-            ],
-            "expr": [
-                ["<token>"],
-                ["<expr>", " + ", "<expr>"],
-                ["new ", "<token>", "()"],
-                ["<expr>", "[", "<expr>", "]"],
-            ],
-            "token": [["<tokens>"]],  # Will be replaced with actual tokens
-        },
-        "start": "S",
+        "bug_type": "unknown",
+        "exploitable": False,
+        "confidence": "low",
+        "root_cause": "Could not parse response",
     }
 ```
 
@@ -1198,29 +1677,29 @@ def get_jsc_grammar() -> dict:
 
 ## Key Design Decisions
 
-### Binary-Only Focus
+### Source-First, Binary Fallback
 
-1. **No source required** - All analysis works on binaries: Ghidra/IDA for static, Frida/angr for dynamic.
+1. **Use WebKit source** - Build with ASAN/coverage, use CodeQL for static analysis, get full symbols.
 
-2. **Coverage via instrumentation** - Frida Stalker or QEMU mode for coverage without recompilation.
+2. **Binary fallback** - For Safari App Store binary testing, fall back to Frida/Ghidra.
 
-3. **Crash analysis from artifacts** - Stack traces, crash addresses, ASAN output when available.
+3. **Crash analysis with context** - LLM sees actual source code at crash site, not just disassembly.
 
-4. **Grammar from observation** - Infer input format from samples and binary strings, not source.
+4. **Grammar for JS** - JavaScript grammar for JSC fuzzing, can be extended for HTML/CSS.
 
-### Safari Considerations
+### WebKit Focus Areas
 
-1. **Code signing** - macOS SIP may block instrumentation. May need to:
-   - Use entitled debugger
-   - Disable SIP (test environment only)
-   - Target WebKit/JSC in isolation
+1. **JavaScriptCore (JSC)** - The JS engine, historically rich with JIT bugs:
+   - DFG/FTL compiler bugs
+   - Type confusion in runtime
+   - Garbage collector issues
 
-2. **JSC as target** - JavaScriptCore is easier to fuzz than full Safari:
-   - Standalone `jsc` binary available
-   - Well-defined input format (JS code)
-   - Many historical vulns in JIT
+2. **WebCore** - DOM, CSS, layout:
+   - Parser bugs (HTML, CSS, SVG)
+   - Use-after-free in DOM
+   - Memory corruption in layout
 
-3. **Crash logs** - macOS stores crash reports in ~/Library/Logs/DiagnosticReports
+3. **WTF** - Low-level utilities, less frequent but possible
 
 ---
 
@@ -1228,16 +1707,16 @@ def get_jsc_grammar() -> dict:
 
 1. [ ] Set up project structure, requirements.txt
 2. [ ] Implement config.py and state.py
-3. [ ] Implement tools/common.py
-4. [ ] Implement tools/binary.py (Ghidra integration)
-5. [ ] Implement tools/fuzzer.py (start with basic mutation, add Frida)
-6. [ ] Implement core.py main loop
-7. [ ] Create agent markdown files
-8. [ ] Implement tools/llm.py
-9. [ ] Implement tools/concolic.py (angr)
-10. [ ] Implement tools/grammar.py
-11. [ ] Implement tools/safari.py
-12. [ ] Test with JSC as target
+3. [ ] Implement tools/webkit.py (build management, harness generation)
+4. [ ] Implement tools/static.py (CodeQL on WebKit source)
+5. [ ] Implement tools/fuzzer.py (libFuzzer with ASAN)
+6. [ ] Implement tools/grammar.py (JavaScript grammar)
+7. [ ] Implement core.py main loop
+8. [ ] Create agent markdown files
+9. [ ] Implement tools/llm.py (source-aware crash analysis)
+10. [ ] Implement tools/concolic.py (angr as backup)
+11. [ ] Implement tools/binary.py (Ghidra/Frida fallback)
+12. [ ] Build WebKit with ASAN, test with JSC
 
 ---
 
@@ -1246,28 +1725,67 @@ def get_jsc_grammar() -> dict:
 ```
 # requirements.txt
 claude-agent-sdk>=0.1.0
-angr>=9.2.0
 anyio>=4.0.0
+```
+
+For concolic/binary fallback (optional):
+```
+angr>=9.2.0
 frida>=16.0.0
 ```
 
 External tools:
-- Ghidra (headless)
-- AFL++ (for QEMU mode)
-- frida-tools
+- **WebKit source** - `git clone https://github.com/WebKit/WebKit.git`
+- **CodeQL CLI** - for static analysis
+- **clang/clang++** - with sanitizer support
+- Ghidra (optional, for binary fallback)
 
 ---
 
 ## Usage
 
 ```bash
-# Hunt for bugs in a binary
-python atlantis/main.py /path/to/binary --timeout 3600
+# Clone WebKit first
+git clone https://github.com/WebKit/WebKit.git ~/WebKit
 
-# Target JSC specifically
-python atlantis/main.py /System/Library/Frameworks/JavaScriptCore.framework/Helpers/jsc \
-    --corpus ./js_corpus --timeout 7200
+# Build WebKit with ASAN
+cd ~/WebKit && Tools/Scripts/build-webkit --release --asan
 
-# Resume from previous state
-python atlantis/main.py ./target --resume state.json
+# Run ATLANTIS on JSC
+python atlantis/main.py jsc --timeout 7200
+
+# With custom JS corpus
+python atlantis/main.py jsc --corpus ./js_corpus --timeout 3600
+
+# Target HTML parser instead
+python atlantis/main.py html --webkit-root ~/WebKit
+
+# Resume from saved state
+python atlantis/main.py jsc --resume state.json
+```
+
+---
+
+## Quick Start Example
+
+```python
+# Minimal example: fuzz JSC for 1 hour
+import anyio
+from atlantis.core import run_hunt
+from atlantis.config import load_config
+
+async def main():
+    config = load_config("config.json")
+    config["fuzzer"]["timeout_per_run"] = 60
+
+    state = await run_hunt(
+        target="jsc",
+        config=config,
+        timeout=3600,
+    )
+
+    print(f"Found {len(state['crashes'])} crashes")
+    print(f"Confirmed vulns: {len(state['vulns'])}")
+
+anyio.run(main)
 ```
